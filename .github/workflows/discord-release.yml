@@ -1,0 +1,79 @@
+# Posts each published Straight2Gate release to Discord: the version, the release notes and download links.
+# It names no person: not the account that published the release, and no @mentions from the notes.
+# The webhook URL is the repository secret DISCORD_WEBHOOK.
+
+name: Discord release notification
+
+on:
+  release:
+    types: [published]
+
+# The job only reads the release from the event; it needs no access to the repository.
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post the release to Discord
+        env:
+          # Passed as environment variables, never pasted into the script, so release text can't run as code.
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          RELEASE_NAME: ${{ github.event.release.name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          RELEASE_DATE: ${{ github.event.release.published_at }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISCORD_WEBHOOK:-}" ]; then
+            echo "::error::The DISCORD_WEBHOOK secret is not set."
+            exit 1
+          fi
+
+          python3 - > payload.json <<'PY'
+          import json, os, re
+
+          env = os.environ
+          tag = env["RELEASE_TAG"]
+          title = env.get("RELEASE_NAME") or f"Straight2Gate {tag.lstrip('v')}"
+          if env.get("RELEASE_PRERELEASE") == "true":
+              title += " (pre-release)"
+          url = env["RELEASE_URL"]
+
+          # The notes come from CHANGELOG.md: "### Added" headings, and bullets wrapped with a two-space indent.
+          # Discord embeds don't show headings, so they become bold lines, and wrapped lines are joined.
+          lines = []
+          for raw in env.get("RELEASE_BODY", "").replace("\r", "").split("\n"):
+              if raw.startswith("### "):
+                  lines.append(f"**{raw[4:].strip()}**")
+              elif re.match(r"^ {2,}\S", raw) and lines and lines[-1]:
+                  lines[-1] += " " + raw.strip()
+              else:
+                  lines.append(raw.rstrip())
+          notes = "\n".join(lines).strip() or "See the release page for details."
+          if len(notes) > 3800:   # an embed's description holds at most 4096 characters
+              notes = notes[:3800].rstrip() + "\n…"
+
+          setup = f"https://github.com/{env['REPOSITORY']}/releases/download/{tag}/ImramLabs.Straight2Gate-win-Setup.exe"
+          embed = {
+              "title": title,
+              "url": url,
+              "description": notes,
+              "color": 0x2EA043,
+              "fields": [{"name": "Download", "value": f"[Installer]({setup}) · [Release page]({url})"}],
+          }
+          if env.get("RELEASE_DATE"):
+              embed["timestamp"] = env["RELEASE_DATE"]
+
+          # allowed_mentions with nothing in parse: no @everyone, role or user pings, whatever the notes contain.
+          print(json.dumps({"embeds": [embed], "allowed_mentions": {"parse": []}}))
+          PY
+
+          curl --fail-with-body --silent --show-error --retry 3 \
+            -H "Content-Type: application/json" \
+            --data @payload.json \
+            "$DISCORD_WEBHOOK"
